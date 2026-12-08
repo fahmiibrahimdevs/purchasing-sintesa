@@ -34,9 +34,9 @@ const modalConfig: Record<TaskReviewType, { title: string; subtitle: string; emp
   },
   verified: {
     title: "Faktur tercatat bulan ini",
-    subtitle: "Daftar faktur pajak yang sudah selesai diinput untuk transaksi pembelian.",
+    subtitle: "Daftar faktur pajak berstatus selesai yang diinput pada bulan berjalan.",
     emptyTitle: "Belum ada faktur tercatat",
-    emptyDesc: "Belum ada faktur pajak yang dicatat untuk periode ini.",
+    emptyDesc: "Belum ada faktur pajak yang diinput pada bulan berjalan.",
   },
 };
 
@@ -79,7 +79,10 @@ export function TaskReviewModal({ type, onClose, onSelectTarget }: Props) {
     if (!isInvoiceQuery) return [];
     const all = invoicesData?.data || [];
     if (type === "verified") {
-      return all.filter((inv) => inv.lifecycle_status === "VERIFIED");
+      const today = new Date();
+      const currentMonthPrefix = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}`;
+      return all.filter((inv) => inv.lifecycle_status === "VERIFIED"
+        && (!inv.created_at || inv.created_at.slice(0, 7) === currentMonthPrefix));
     }
     if (type === "missing_file") {
       return all.filter(

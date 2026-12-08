@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, CheckCircle2, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, CircleDollarSign, Download, ExternalLink, Eye, FileClock, FileText, FileUp, FileWarning, Folder, FolderOpen, Pencil, Plus, ReceiptText, RotateCcw, Rows3, Search, Table2, Trash2, XCircle } from "lucide-react";
+import { ArrowLeft, ArrowUpDown, CheckCircle2, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, CircleDollarSign, Download, ExternalLink, Eye, FileClock, FileText, FileUp, FileWarning, Folder, FolderOpen, Pencil, Plus, ReceiptText, RotateCcw, Rows3, Search, Table2, Trash2, X, XCircle } from "lucide-react";
 import { api, dateText, dateTimeText, downloadFile, jsonBody, money, monthText, quantityText } from "../lib/api";
 import { useDebouncedValue } from "../lib/hooks";
 import { confirmAction, confirmDeleteWithKeyword, showUndoToast } from "../lib/swal";
@@ -20,6 +20,71 @@ type InvoiceTableEntry = { item: PurchaseItem; quantity: number; dpp: number; pp
 type InvoiceTableGroup = { key: string; invoice?: InvoiceLink; purchaseDate: string; purchaseGroupCode: string; supplierName: string; entries: InvoiceTableEntry[] };
 type InvoiceTableRow = { key: string; group: InvoiceTableGroup; entry: InvoiceTableEntry };
 type InvoiceFilePreview = { id: string; nsfp: string; original_filename: string; mime_type: string; version?: number };
+type InvoiceStatusFilter = "" | "unlinked" | "missing_file" | "complete" | "replacement";
+type InvoiceSortOption = "invoice_date_desc" | "tax_period_desc" | "tax_period_asc";
+const TAX_PERIOD_MONTHS = Array.from({ length: 12 }, (_, index) => {
+  const month = index + 1;
+  const label = monthText(month);
+  return { value: String(month), label: `${label.charAt(0).toLocaleUpperCase("id-ID")}${label.slice(1)}` };
+});
+
+function taxPeriodParts(invoice?: InvoiceLink) {
+  if (!invoice) return null;
+  const fallback = periodFromInvoiceDate(invoice.invoice_date || "");
+  const year = Number(invoice.tax_period_year || fallback.year || 0);
+  const month = Number(invoice.tax_period_month || fallback.month || 0);
+  if (!year || !month) return null;
+  return { year, month };
+}
+
+function formatTaxPeriod(invoice?: InvoiceLink) {
+  const period = taxPeriodParts(invoice);
+  if (!period) return "—";
+  const label = monthText(period.month);
+  return `${label.charAt(0).toLocaleUpperCase("id-ID")}${label.slice(1)} ${period.year}`;
+}
+
+function matchesDateDay(date: string, range: { from: string; to: string }) {
+  const day = date.slice(0, 10);
+  return (!range.from || day >= range.from) && (!range.to || day <= range.to);
+}
+
+function matchesInvoicePeriod(invoice: InvoiceLink | undefined, periodYear: string, periodMonth: string) {
+  if (!periodYear && !periodMonth) return true;
+  const period = taxPeriodParts(invoice);
+  if (!period) return false;
+  if (periodYear && period.year !== Number(periodYear)) return false;
+  if (periodMonth && period.month !== Number(periodMonth)) return false;
+  return true;
+}
+
+function matchesGroupStatus(invoice: InvoiceLink | undefined, statusFilter: InvoiceStatusFilter) {
+  const isReplacement = Boolean(invoice && (invoice.file_replacement_pending || invoice.lifecycle_status === "CANCELLED"));
+  if (statusFilter === "unlinked") return !invoice;
+  if (statusFilter === "missing_file") return Boolean(invoice && !isReplacement && !invoice.latest_attachment_id);
+  if (statusFilter === "complete") return Boolean(invoice && !isReplacement && invoice.latest_attachment_id);
+  if (statusFilter === "replacement") return Boolean(invoice && isReplacement);
+  return true;
+}
+
+function compareInvoiceGroups(a: InvoiceTableGroup, b: InvoiceTableGroup, sortBy: InvoiceSortOption) {
+  if (!a.invoice) return b.invoice ? 1 : 0;
+  if (!b.invoice) return -1;
+  const dateA = a.invoice.invoice_date || a.purchaseDate;
+  const dateB = b.invoice.invoice_date || b.purchaseDate;
+  const nsfpCompare = (a.invoice.nsfp || a.purchaseGroupCode).localeCompare(b.invoice.nsfp || b.purchaseGroupCode);
+  if (sortBy === "tax_period_desc" || sortBy === "tax_period_asc") {
+    const dir = sortBy === "tax_period_desc" ? -1 : 1;
+    const periodA = taxPeriodParts(a.invoice);
+    const periodB = taxPeriodParts(b.invoice);
+    const yearDiff = ((periodA?.year || 0) - (periodB?.year || 0)) * dir;
+    if (yearDiff !== 0) return yearDiff;
+    const monthDiff = ((periodA?.month || 0) - (periodB?.month || 0)) * dir;
+    if (monthDiff !== 0) return monthDiff;
+    return (dateA.localeCompare(dateB) * dir) || nsfpCompare;
+  }
+  return dateB.localeCompare(dateA) || nsfpCompare;
+}
 
 function localDateInputValue(date: Date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
@@ -79,7 +144,10 @@ export function InvoicePage({ user, onCreateInvoice, onEditInvoice, notify, navH
   const debouncedSearch = useDebouncedValue(search.trim());
   const [supplierId, setSupplierId] = useState("");
   const [projectId, setProjectId] = useState("");
-  const [statusFilter, setStatusFilter] = useState<"" | "unlinked" | "missing_file" | "complete" | "replacement">("");
+  const [statusFilter, setStatusFilter] = useState<InvoiceStatusFilter>("");
+  const [periodMonth, setPeriodMonth] = useState("");
+  const [periodYear, setPeriodYear] = useState("");
+  const [sortBy, setSortBy] = useState<InvoiceSortOption>("invoice_date_desc");
   const [dateRange, setDateRange] = useState(defaultDateRange);
   const [view, setView] = useState<"grouped" | "flat">("flat");
   const [groupsPage, setGroupsPage] = useState(1);
@@ -175,14 +243,25 @@ export function InvoicePage({ user, onCreateInvoice, onEditInvoice, notify, navH
       }
     }
 
-    return [...groups.values()].sort((a, b) => {
-      if (!a.invoice) return b.invoice ? 1 : 0;
-      if (!b.invoice) return -1;
-      const dateA = a.invoice?.invoice_date || a.purchaseDate;
-      const dateB = b.invoice?.invoice_date || b.purchaseDate;
-      return dateB.localeCompare(dateA) || (a.invoice?.nsfp || a.purchaseGroupCode).localeCompare(b.invoice?.nsfp || b.purchaseGroupCode);
-    });
+    return [...groups.values()].sort((a, b) => compareInvoiceGroups(a, b, "invoice_date_desc"));
   }, [items]);
+
+  const availablePeriodYears = useMemo(() => {
+    const years = new Set<number>([new Date().getFullYear()]);
+    for (const group of tableGroups) {
+      const period = taxPeriodParts(group.invoice);
+      if (period?.year) years.add(period.year);
+    }
+    if (periodYear) years.add(Number(periodYear));
+    return [...years].sort((a, b) => b - a);
+  }, [tableGroups, periodYear]);
+
+  function clearDefaultDateRangeForPeriod(nextYear: string, nextMonth: string) {
+    if ((nextYear || nextMonth) && dateRange.from === defaultDateRange.from && dateRange.to === defaultDateRange.to) {
+      setDateRange({ from: "", to: "" });
+    }
+  }
+
   const statusCounts = useMemo(() => {
     let all = 0;
     let unlinked = 0;
@@ -191,21 +270,18 @@ export function InvoicePage({ user, onCreateInvoice, onEditInvoice, notify, navH
     let replacement = 0;
 
     for (const group of tableGroups) {
+      if (!matchesInvoicePeriod(group.invoice, periodYear, periodMonth)) continue;
       const isUnlinked = !group.invoice;
       const isReplacement = Boolean(group.invoice && (group.invoice.file_replacement_pending || group.invoice.lifecycle_status === "CANCELLED"));
       const isMissingFile = Boolean(group.invoice && !isReplacement && !group.invoice.latest_attachment_id);
       const isComplete = Boolean(group.invoice && !isReplacement && group.invoice.latest_attachment_id);
 
-      const dateMatches = (date: string) => {
-        const day = date.slice(0, 10);
-        return (!dateRange.from || day >= dateRange.from) && (!dateRange.to || day <= dateRange.to);
-      };
-      if (group.invoice && !dateMatches(group.invoice.invoice_date)) continue;
-      if (!group.invoice && !group.entries.some((e) => dateMatches(e.item.purchase_date || group.purchaseDate))) continue;
-
-      const matchingEntries = projectId
+      const projectEntries = projectId
         ? group.entries.filter((entry) => projectId === "none" ? !entry.item.project_id : entry.item.project_id === projectId)
         : group.entries;
+      const matchingEntries = group.invoice
+        ? (matchesDateDay(group.invoice.invoice_date, dateRange) ? projectEntries : [])
+        : projectEntries.filter((entry) => matchesDateDay(entry.item.purchase_date || group.purchaseDate, dateRange));
       if (!matchingEntries.length) continue;
 
       const count = matchingEntries.length;
@@ -217,7 +293,7 @@ export function InvoicePage({ user, onCreateInvoice, onEditInvoice, notify, navH
     }
 
     return { all, unlinked, missing_file, complete, replacement };
-  }, [tableGroups, dateRange.from, dateRange.to, projectId]);
+  }, [tableGroups, dateRange, periodYear, periodMonth, projectId]);
 
   const projectCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -225,20 +301,14 @@ export function InvoicePage({ user, onCreateInvoice, onEditInvoice, notify, navH
     let none = 0;
 
     for (const group of tableGroups) {
-      const dateMatches = (date: string) => {
-        const day = date.slice(0, 10);
-        return (!dateRange.from || day >= dateRange.from) && (!dateRange.to || day <= dateRange.to);
-      };
-      if (group.invoice && !dateMatches(group.invoice.invoice_date)) continue;
-      if (!group.invoice && !group.entries.some((e) => dateMatches(e.item.purchase_date || group.purchaseDate))) continue;
+      if (!matchesInvoicePeriod(group.invoice, periodYear, periodMonth)) continue;
+      if (!matchesGroupStatus(group.invoice, statusFilter)) continue;
 
-      const isReplacement = Boolean(group.invoice && (group.invoice.file_replacement_pending || group.invoice.lifecycle_status === "CANCELLED"));
-      if (statusFilter === "unlinked" && group.invoice) continue;
-      if (statusFilter === "missing_file" && (!group.invoice || isReplacement || group.invoice.latest_attachment_id)) continue;
-      if (statusFilter === "complete" && (!group.invoice || isReplacement || !group.invoice.latest_attachment_id)) continue;
-      if (statusFilter === "replacement" && (!group.invoice || !isReplacement)) continue;
+      const entries = group.invoice
+        ? (matchesDateDay(group.invoice.invoice_date, dateRange) ? group.entries : [])
+        : group.entries.filter((entry) => matchesDateDay(entry.item.purchase_date || group.purchaseDate, dateRange));
 
-      for (const entry of group.entries) {
+      for (const entry of entries) {
         all++;
         if (!entry.item.project_id) {
           none++;
@@ -249,37 +319,29 @@ export function InvoicePage({ user, onCreateInvoice, onEditInvoice, notify, navH
     }
 
     return { all, none, get: (id: string) => counts.get(id) || 0 };
-  }, [tableGroups, dateRange.from, dateRange.to, statusFilter]);
+  }, [tableGroups, dateRange, periodYear, periodMonth, statusFilter]);
 
-  const filteredTableGroups = useMemo(() => tableGroups.flatMap((group) => {
-    let entries = projectId
-      ? group.entries.filter((entry) => projectId === "none" ? !entry.item.project_id : entry.item.project_id === projectId)
-      : group.entries;
-    if (!entries.length) return [];
-    const dateMatches = (date: string) => {
-      const day = date.slice(0, 10);
-      return (!dateRange.from || day >= dateRange.from) && (!dateRange.to || day <= dateRange.to);
-    };
-    if (group.invoice) {
-      if (!dateMatches(group.invoice.invoice_date)) return [];
-    } else {
-      entries = entries.filter((entry) => dateMatches(entry.item.purchase_date || group.purchaseDate));
+  const filteredTableGroups = useMemo(() => {
+    const matched = tableGroups.flatMap((group) => {
+      if (!matchesInvoicePeriod(group.invoice, periodYear, periodMonth)) return [];
+      if (!matchesGroupStatus(group.invoice, statusFilter)) return [];
+
+      let entries = projectId
+        ? group.entries.filter((entry) => projectId === "none" ? !entry.item.project_id : entry.item.project_id === projectId)
+        : group.entries;
       if (!entries.length) return [];
-    }
 
-    const isReplacement = Boolean(group.invoice && (group.invoice.file_replacement_pending || group.invoice.lifecycle_status === "CANCELLED"));
-    if (statusFilter === "unlinked") {
-      if (group.invoice) return [];
-    } else if (statusFilter === "missing_file") {
-      if (!group.invoice || isReplacement || group.invoice.latest_attachment_id) return [];
-    } else if (statusFilter === "complete") {
-      if (!group.invoice || isReplacement || !group.invoice.latest_attachment_id) return [];
-    } else if (statusFilter === "replacement") {
-      if (!group.invoice || !isReplacement) return [];
-    }
+      if (group.invoice) {
+        if (!matchesDateDay(group.invoice.invoice_date, dateRange)) return [];
+      } else {
+        entries = entries.filter((entry) => matchesDateDay(entry.item.purchase_date || group.purchaseDate, dateRange));
+        if (!entries.length) return [];
+      }
 
-    return [{ ...group, entries }];
-  }), [dateRange.from, dateRange.to, projectId, statusFilter, tableGroups]);
+      return [{ ...group, entries }];
+    });
+    return matched.sort((a, b) => compareInvoiceGroups(a, b, sortBy));
+  }, [dateRange, periodYear, periodMonth, projectId, sortBy, statusFilter, tableGroups]);
   const flatTableRows = useMemo(() => filteredTableGroups.flatMap((group) => group.entries.map((entry, index) => ({
     key: `${group.key}:${entry.item.id}:${index}`,
     group,
@@ -322,13 +384,13 @@ export function InvoicePage({ user, onCreateInvoice, onEditInvoice, notify, navH
 
   useEffect(() => {
     setGroupsPage(1);
-  }, [debouncedSearch, supplierId, projectId, dateRange.from, dateRange.to, groupsPageSize, view]);
+  }, [debouncedSearch, supplierId, projectId, periodMonth, periodYear, sortBy, dateRange.from, dateRange.to, groupsPageSize, view]);
 
   useEffect(() => {
     if (groupsPage > displayedPageCount) setGroupsPage(displayedPageCount);
   }, [groupsPage, displayedPageCount]);
 
-  const hasActiveFilters = Boolean(search.trim() || supplierId || projectId || statusFilter
+  const hasActiveFilters = Boolean(search.trim() || supplierId || projectId || statusFilter || periodMonth || periodYear || sortBy !== "invoice_date_desc"
     || dateRange.from !== defaultDateRange.from || dateRange.to !== defaultDateRange.to);
 
   function toggleGroup(groupKey: string) {
@@ -373,20 +435,53 @@ export function InvoicePage({ user, onCreateInvoice, onEditInvoice, notify, navH
   return <div>
     <SectionHeading title="Faktur Pajak" description="Pantau barang wajib faktur dan kelengkapan faktur pada setiap nota pembelian." action={canWork ? <Button onClick={() => onCreateInvoice()}><Plus size={16} />Input Faktur</Button> : undefined} />
     <SummaryCards autoFit cards={[
-      { label: "Faktur tercatat bulan ini", value: invoiceSummary?.active_invoices_this_month ?? 0, unit: "faktur", detail: "Jumlah faktur bertanggal bulan ini", icon: ReceiptText, tone: "blue", loading: invoiceSummaryLoading },
-      { label: "Nilai PPN bulan ini", value: money(invoiceSummary?.active_invoice_ppn_this_month), detail: "Total PPN faktur bulan ini", icon: CircleDollarSign, tone: "emerald", loading: invoiceSummaryLoading },
+      { label: "Faktur tercatat bulan ini", value: invoiceSummary?.active_invoices_this_month ?? 0, unit: "faktur", detail: "Jumlah faktur diinput bulan ini", icon: ReceiptText, tone: "blue", loading: invoiceSummaryLoading },
+      { label: "Nilai PPN bulan ini", value: money(invoiceSummary?.active_invoice_ppn_this_month), detail: "Total PPN faktur diinput bulan ini", icon: CircleDollarSign, tone: "emerald", loading: invoiceSummaryLoading },
       { label: "Barang belum ada faktur", value: itemsWithoutInvoice, unit: "barang", detail: "Belum tertaut ke faktur", icon: FileWarning, tone: "amber", loading: coverageLoading, onReview: () => { setStatusFilter("unlinked"); setGroupsPage(1); } },
       { label: "Faktur belum ada lampiran", value: invoiceSummary?.invoices_without_attachment ?? 0, unit: "faktur", detail: "PDF belum diunggah", icon: FileUp, tone: "orange", loading: invoiceSummaryLoading, onReview: () => { setStatusFilter("missing_file"); setGroupsPage(1); } },
       { label: "Menunggu faktur pengganti", value: invoiceSummary?.replacement_invoices_pending ?? 0, unit: "faktur", detail: "Versi terakhir dibatalkan", icon: FileClock, tone: "violet", loading: invoiceSummaryLoading, onReview: () => { setStatusFilter("replacement"); setGroupsPage(1); } },
     ]} />
     <section className="mb-4 space-y-2 rounded-2xl border border-slate-200 bg-white p-2 shadow-card">
-      <div className="flex flex-col gap-2 xl:flex-row xl:items-center">
+      <div className="flex flex-wrap items-center gap-2">
         <div className="relative min-w-[200px] flex-1"><Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={16} /><input className={`${inputClass} pl-9`} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Cari kode, supplier, nota, project, barang…" /></div>
         <div className="flex h-[42px] shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2" role="group" aria-label="Rentang tanggal faktur">
           <label className="flex min-w-0 flex-col justify-center px-0.5"><span className="text-[9px] font-semibold uppercase leading-3 tracking-wide text-slate-400">Dari</span><input type="date" aria-label="Tanggal mulai" title="Tanggal mulai" value={dateRange.from} max={dateRange.to || undefined} onChange={(event) => { setDateRange((range) => ({ ...range, from: event.target.value })); setGroupsPage(1); }} className="h-5 w-[116px] min-w-0 bg-transparent text-xs font-medium text-slate-700 outline-none" /></label>
           <span aria-hidden="true" className="h-6 w-px shrink-0 bg-slate-200" />
           <label className="flex min-w-0 flex-col justify-center px-0.5"><span className="text-[9px] font-semibold uppercase leading-3 tracking-wide text-slate-400">Sampai</span><input type="date" aria-label="Tanggal akhir" title="Tanggal akhir" value={dateRange.to} min={dateRange.from || undefined} onChange={(event) => { setDateRange((range) => ({ ...range, to: event.target.value })); setGroupsPage(1); }} className="h-5 w-[116px] min-w-0 bg-transparent text-xs font-medium text-slate-700 outline-none" /></label>
+          {(dateRange.from || dateRange.to) && (
+            <button type="button" aria-label="Kosongkan rentang tanggal" title="Tampilkan semua tanggal" onClick={() => { setDateRange({ from: "", to: "" }); setGroupsPage(1); }} className="grid h-6 w-6 place-items-center rounded-md text-slate-400 transition hover:bg-slate-100 hover:text-slate-700">
+              <X size={13} />
+            </button>
+          )}
         </div>
+        <div className="flex h-[42px] shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2" role="group" aria-label="Filter masa dan tahun pajak">
+          <label className="flex min-w-0 flex-col justify-center px-0.5">
+            <span className="text-[9px] font-semibold uppercase leading-3 tracking-wide text-slate-400">Masa</span>
+            <select aria-label="Filter masa pajak" value={periodMonth} onChange={(event) => { const nextMonth = event.target.value; setPeriodMonth(nextMonth); clearDefaultDateRangeForPeriod(periodYear, nextMonth); setGroupsPage(1); }} className="h-5 min-w-[104px] bg-transparent text-xs font-medium text-slate-700 outline-none">
+              <option value="">Semua masa</option>
+              {TAX_PERIOD_MONTHS.map((month) => <option key={month.value} value={month.value}>{month.label}</option>)}
+            </select>
+          </label>
+          <span aria-hidden="true" className="h-6 w-px shrink-0 bg-slate-200" />
+          <label className="flex min-w-0 flex-col justify-center px-0.5">
+            <span className="text-[9px] font-semibold uppercase leading-3 tracking-wide text-slate-400">Tahun</span>
+            <select aria-label="Filter tahun pajak" value={periodYear} onChange={(event) => { const nextYear = event.target.value; setPeriodYear(nextYear); clearDefaultDateRangeForPeriod(nextYear, periodMonth); setGroupsPage(1); }} className="h-5 min-w-[78px] bg-transparent text-xs font-medium text-slate-700 outline-none">
+              <option value="">Semua</option>
+              {availablePeriodYears.map((year) => <option key={year} value={String(year)}>{year}</option>)}
+            </select>
+          </label>
+        </div>
+        <label className="flex h-[42px] shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5">
+          <ArrowUpDown size={14} className="shrink-0 text-slate-400" aria-hidden="true" />
+          <span className="flex flex-col justify-center">
+            <span className="text-[9px] font-semibold uppercase leading-3 tracking-wide text-slate-400">Urutkan</span>
+            <select aria-label="Urutkan daftar faktur" value={sortBy} onChange={(event) => { setSortBy(event.target.value as InvoiceSortOption); setGroupsPage(1); }} className="h-5 bg-transparent text-xs font-medium text-slate-700 outline-none">
+              <option value="invoice_date_desc">Tanggal faktur terbaru</option>
+              <option value="tax_period_desc">Masa pajak terbaru</option>
+              <option value="tax_period_asc">Masa pajak terlama</option>
+            </select>
+          </span>
+        </label>
         <SearchableSelect className={`${inputClass} xl:w-[210px]`} value={supplierId} placeholder="Semua supplier" searchPlaceholder="Cari supplier…" options={suppliers.filter((supplier) => supplier.is_active).map((supplier) => ({ value: supplier.id, label: supplier.name, sublabel: supplier.supplier_code }))} onChange={setSupplierId} />
         <div className="inline-flex w-fit shrink-0 items-center rounded-xl bg-slate-100 p-1">
           <button type="button" aria-pressed={view === "grouped"} onClick={() => { setView("grouped"); setGroupsPage(1); }} className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold ${view === "grouped" ? "bg-white text-blue-700 shadow-sm" : "text-slate-600 hover:text-slate-900"}`}><Rows3 size={15} />Grouped</button>
@@ -461,6 +556,9 @@ export function InvoicePage({ user, onCreateInvoice, onEditInvoice, notify, navH
             setSupplierId("");
             setProjectId("");
             setStatusFilter("");
+            setPeriodMonth("");
+            setPeriodYear("");
+            setSortBy("invoice_date_desc");
             setDateRange(defaultDateRange);
             setGroupsPage(1);
           }}
@@ -473,7 +571,7 @@ export function InvoicePage({ user, onCreateInvoice, onEditInvoice, notify, navH
     </section>
     <ErrorBanner message={error instanceof Error ? error.message : null} />
     <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-card">
-      {isLoading ? <LoadingState label="Mengambil daftar barang berfaktur…" /> : !displayedCount ? <div className="p-4"><EmptyState title={tableGroups.some((group) => group.invoice) ? "Tidak ada data yang cocok" : "Belum ada faktur terinput"} description={tableGroups.some((group) => group.invoice) ? "Coba ubah rentang tanggal atau filter yang dipilih." : "Tabel ini menampilkan barang yang perlu ditautkan ke faktur."} /></div> : view === "flat" ? <div className="overflow-x-auto"><table className="w-full min-w-[1500px] text-left text-sm"><thead className="bg-slate-50 text-xs uppercase tracking-wide text-slate-600"><tr><th className="px-3 py-3">Tanggal</th><th className="px-3 py-3">No. faktur</th><th className="px-3 py-3">Supplier</th><th className="px-3 py-3">Project</th><th className="px-3 py-3">Nama barang</th><th className="px-3 py-3 text-right">Qty</th><th className="px-3 py-3">UOM</th><th className="px-3 py-3 text-right">Harga</th><th className="px-3 py-3 text-right">Sub total</th><th className="px-3 py-3 text-right">PPN</th><th className="px-3 py-3 text-right">Total</th><th className="px-3 py-3">Status</th><th className="px-3 py-3">Aksi</th></tr></thead><tbody className="divide-y divide-slate-100">{pageTableRows.map(({ key, group, entry }) => {
+      {isLoading ? <LoadingState label="Mengambil daftar barang berfaktur…" /> : !displayedCount ? <div className="p-4"><EmptyState title={tableGroups.some((group) => group.invoice) ? "Tidak ada data yang cocok" : "Belum ada faktur terinput"} description={tableGroups.some((group) => group.invoice) ? "Coba ubah rentang tanggal, masa pajak, atau filter yang dipilih." : "Tabel ini menampilkan barang yang perlu ditautkan ke faktur."} /></div> : view === "flat" ? <div className="overflow-x-auto"><table className="w-full min-w-[1580px] text-left text-sm"><thead className="bg-slate-50 text-xs uppercase tracking-wide text-slate-600"><tr><th className="px-3 py-3">Tanggal</th><th className="px-3 py-3">No. faktur</th><th className="px-3 py-3">Masa pajak</th><th className="px-3 py-3">Supplier</th><th className="px-3 py-3">Project</th><th className="px-3 py-3">Nama barang</th><th className="px-3 py-3 text-right">Qty</th><th className="px-3 py-3">UOM</th><th className="px-3 py-3 text-right">Harga</th><th className="px-3 py-3 text-right">Sub total</th><th className="px-3 py-3 text-right">PPN</th><th className="px-3 py-3 text-right">Total</th><th className="px-3 py-3">Status</th><th className="px-3 py-3">Aksi</th></tr></thead><tbody className="divide-y divide-slate-100">{pageTableRows.map(({ key, group, entry }) => {
         const invoice = group.invoice;
         const { item } = entry;
         const canDelete = Boolean(invoice && canWork && invoice.lifecycle_status !== "REPLACED");
@@ -482,6 +580,7 @@ export function InvoicePage({ user, onCreateInvoice, onEditInvoice, notify, navH
         return <tr key={key} id={`row-item-${item.id}`} className="transition hover:bg-slate-50/70">
           <td className="whitespace-nowrap px-3 py-2.5 text-slate-600">{dateText(invoice?.invoice_date || item.purchase_date || group.purchaseDate)}</td>
           <td className="whitespace-nowrap px-3 py-2.5">{invoice ? <button type="button" onClick={() => setSelectedInvoiceId(invoice.id)} className="font-medium text-blue-700 hover:text-blue-900 hover:underline">{invoice.nsfp}</button> : <span className="text-slate-400">—</span>}</td>
+          <td className="whitespace-nowrap px-3 py-2.5 text-slate-600">{invoice ? formatTaxPeriod(invoice) : <span className="text-slate-400">—</span>}</td>
           <td className="whitespace-nowrap px-3 py-2.5">{item.supplier_name || group.supplierName}</td>
           <td className="max-w-[180px] whitespace-normal px-3 py-2.5">{item.project_name || "Tanpa project"}</td>
           <td className="max-w-[260px] whitespace-normal px-3 py-2.5 font-medium text-slate-900">{item.item_name}</td>
@@ -508,7 +607,7 @@ export function InvoicePage({ user, onCreateInvoice, onEditInvoice, notify, navH
               <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
                 <div className="flex min-w-0 items-center gap-3">
                   <button type="button" aria-label={collapsed ? "Buka grup faktur" : "Ciutkan grup faktur"} aria-expanded={!collapsed} title={collapsed ? "Buka barang" : "Ciutkan barang"} onClick={() => toggleGroup(group.key)} className="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-slate-200 bg-white text-blue-600 shadow-sm transition hover:bg-blue-50">{collapsed ? <Folder size={18} /> : <FolderOpen size={18} />}</button>
-                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1"><span className="font-semibold text-slate-900">{invoice ? <button type="button" aria-label={`Buka detail faktur ${invoice.nsfp}`} title={`Buka detail faktur ${invoice.nsfp}`} onClick={() => setSelectedInvoiceId(invoice.id)} className="group inline-flex items-center gap-1.5 rounded-sm text-left leading-none text-slate-800 transition hover:text-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50"><span className="leading-none">{invoice.nsfp}</span><ExternalLink size={16} strokeWidth={2.2} aria-hidden="true" className="shrink-0 -translate-y-0.5 text-blue-600 transition group-hover:text-blue-700" /></button> : "Belum ada nomor faktur"}</span><span className="text-sm font-normal leading-5 text-slate-600">{invoice ? <>{dateText(invoice.invoice_date)} <span className="px-1">·</span> {group.supplierName} <span className="px-1">·</span> {group.entries.length} barang</> : `${group.entries.length} barang belum tertaut ke faktur`}</span></div>
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1"><span className="font-semibold text-slate-900">{invoice ? <button type="button" aria-label={`Buka detail faktur ${invoice.nsfp}`} title={`Buka detail faktur ${invoice.nsfp}`} onClick={() => setSelectedInvoiceId(invoice.id)} className="group inline-flex items-center gap-1.5 rounded-sm text-left leading-none text-slate-800 transition hover:text-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50"><span className="leading-none">{invoice.nsfp}</span><ExternalLink size={16} strokeWidth={2.2} aria-hidden="true" className="shrink-0 -translate-y-0.5 text-blue-600 transition group-hover:text-blue-700" /></button> : "Belum ada nomor faktur"}</span><span className="text-sm font-normal leading-5 text-slate-600">{invoice ? <>{dateText(invoice.invoice_date)} <span className="px-1">·</span> Masa {formatTaxPeriod(invoice)} <span className="px-1">·</span> {group.supplierName} <span className="px-1">·</span> {group.entries.length} barang</> : `${group.entries.length} barang belum tertaut ke faktur`}</span></div>
                 </div>
                 <div className="flex flex-1 flex-wrap items-center justify-end gap-x-6 gap-y-2">
                   <div className="flex shrink-0 items-center gap-3"><div className="flex flex-wrap items-center gap-2">{invoice?.file_replacement_pending ? <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800" title="Versi file faktur dibatalkan dan sedang menunggu faktur pengganti."><span className="font-semibold">Versi dibatalkan</span><span aria-hidden="true">·</span>menunggu faktur pengganti</span> : <StatusBadge value={invoiceTableStatus(invoice)} />}</div>{invoice && <><span aria-hidden="true" className="h-6 border-l border-slate-300" /><div className="flex items-center gap-2">{canWork && <Button variant="secondary" title={`Edit atau revisi faktur ${invoice.nsfp}`} className="px-2.5 py-1.5 text-xs" disabled={!canEdit} onClick={() => onEditInvoice(invoice.id)}><Pencil size={13} />Edit</Button>}<Button type="button" variant="secondary" className="px-2.5 py-1.5 text-xs" disabled={!invoice.latest_attachment_id} title={invoice.latest_attachment_id ? `Buka file faktur ${invoice.nsfp}` : "File faktur belum tersedia"} onClick={() => setPreviewFile({ id: invoice.latest_attachment_id!, nsfp: invoice.nsfp, original_filename: invoice.latest_attachment_filename || `${invoice.nsfp}.pdf`, mime_type: invoice.latest_attachment_mime_type || "application/pdf" })}><Eye size={13} />Faktur</Button>{canWork && <Button variant="dangerGhost" title={canDelete ? `Hapus faktur ${invoice.nsfp}` : "Faktur ini sudah digantikan sehingga tidak dapat dihapus."} className="px-2.5 py-1.5 text-xs" disabled={!canDelete} onClick={() => void deleteInvoice(invoice, group.entries.length)}><Trash2 size={13} />Delete</Button>}</div></>}</div>

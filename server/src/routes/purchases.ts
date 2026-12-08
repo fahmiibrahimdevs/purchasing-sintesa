@@ -80,7 +80,7 @@ export async function itemsForDocuments(documentIds: string[], includeInvoiceAtt
            (SELECT att.mime_type FROM attachments att WHERE att.tax_invoice_id=ti.id AND att.category='TAX_INVOICE_PDF' ORDER BY att.uploaded_at DESC, att.id DESC LIMIT 1) AS latest_attachment_mime_type,`
         : "NULL AS latest_attachment_id, NULL AS latest_attachment_filename, NULL AS latest_attachment_mime_type,";
       const [invoiceRows] = await pool.execute(
-        `SELECT a.purchase_item_id, ti.id, ti.nsfp, ti.invoice_date, ti.lifecycle_status, ti.invoice_kind, ti.created_at,
+        `SELECT a.purchase_item_id, ti.id, ti.nsfp, ti.invoice_date, ti.tax_period_year, ti.tax_period_month, ti.lifecycle_status, ti.invoice_kind, ti.created_at,
            (SELECT att.id FROM attachments att WHERE att.tax_invoice_id=ti.id AND att.category='TAX_INVOICE_PDF' ORDER BY att.uploaded_at DESC, att.id DESC LIMIT 1) AS _latest_attachment_id,
            ${latestAttachmentSelect}
            SUM(COALESCE(a.allocated_quantity, pi.quantity)) AS allocated_quantity,
@@ -91,7 +91,7 @@ export async function itemsForDocuments(documentIds: string[], includeInvoiceAtt
          JOIN tax_invoices ti ON ti.id=tl.tax_invoice_id
          JOIN purchase_items pi ON pi.id=a.purchase_item_id
          WHERE a.purchase_item_id IN (${itemPlaceholders})
-         GROUP BY a.purchase_item_id, ti.id, ti.nsfp, ti.invoice_date, ti.lifecycle_status, ti.invoice_kind, ti.created_at
+         GROUP BY a.purchase_item_id, ti.id, ti.nsfp, ti.invoice_date, ti.tax_period_year, ti.tax_period_month, ti.lifecycle_status, ti.invoice_kind, ti.created_at
          ORDER BY ti.invoice_date DESC, ti.created_at DESC`,
         itemIds
       );

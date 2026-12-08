@@ -16,14 +16,14 @@ router.get("/dashboard-summary", async (c) => {
   );
   const [invoiceRows] = await pool.query(
     `SELECT lifecycle_status, COUNT(*) AS total FROM tax_invoices
-     WHERE invoice_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01')
-       AND invoice_date < DATE_ADD(DATE_FORMAT(CURDATE(), '%Y-%m-01'), INTERVAL 1 MONTH)
+     WHERE created_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01')
+       AND created_at < DATE_ADD(DATE_FORMAT(CURDATE(), '%Y-%m-01'), INTERVAL 1 MONTH)
      GROUP BY lifecycle_status`
   );
   const [monthlyInvoiceDetailRows] = await pool.query(
     `SELECT id, lifecycle_status, ppn_amount FROM tax_invoices
-     WHERE invoice_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01')
-       AND invoice_date < DATE_ADD(DATE_FORMAT(CURDATE(), '%Y-%m-01'), INTERVAL 1 MONTH)`
+     WHERE created_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01')
+       AND created_at < DATE_ADD(DATE_FORMAT(CURDATE(), '%Y-%m-01'), INTERVAL 1 MONTH)`
   );
   const [replacementCandidates] = await pool.query(
     `SELECT ti.id, latest.id AS latest_attachment_id

@@ -230,7 +230,7 @@ export function DashboardPage({ user, onNavigate }: Props) {
       unit: "faktur",
       icon: FileCheck2,
       tone: "emerald" as const,
-      detail: "Selesai diinput",
+      detail: "Diinput bulan ini",
       loading: isLoading,
       onReview: () => setReviewModal("verified"),
       badge: <span className="grid h-8 w-8 place-items-center rounded-lg bg-emerald-50 text-emerald-600"><CheckCircle2 size={16} /></span>,
